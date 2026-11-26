@@ -552,11 +552,12 @@ jobs:
 
   # Housekeeping only: never fails the run.
   prune-images:
-    needs: [setup, deploy-backend, deploy-frontend]
-    # Either half landing is reason enough to tidy up after it.
+    needs: [setup, build-backend, build-frontend, deploy-backend, deploy-frontend]
+    # Version cleanup can run for the successful half of a partial deployment.
     if: >-
-      needs.deploy-backend.result == 'success'
-      || needs.deploy-frontend.result == 'success'
+      !cancelled()
+      && (needs.deploy-backend.result == 'success'
+          || needs.deploy-frontend.result == 'success')
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
@@ -564,6 +565,8 @@ jobs:
       # the host fails this one, and a failed step would otherwise skip the
       # semver sweep below along with it.
       - name: Prune dangling images on the host
+        # Preserve the host-wide step's previous all-dependencies-success gate.
+        if: needs.deploy-backend.result == 'success' && needs.deploy-frontend.result == 'success'
         continue-on-error: true
         uses: appleboy/ssh-action@v1.2.0
         with:
@@ -574,71 +577,57 @@ jobs:
           # every pull, leaving layers the semver sweep below never looks at.
           script: docker image prune --force
 
-      # Only bites once api-meter deploys by release tag: the image tag is
-      # whatever `branch` the Release body carried, so today it is `dev` or
-      # `prod` and this exits early. When that becomes a vX.Y.Z, the versioned
-      # images would otherwise pile up untouched.
       - name: Prune old semver images
         continue-on-error: true
         uses: appleboy/ssh-action@v1.2.0
         env:
-          ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ needs.setup.outputs.image_tag }}
-          ACTIVE: ${{ needs.setup.outputs.active }}
+          BACKEND_URI: ${{ needs.deploy-backend.result == 'success' && needs.build-backend.outputs.image || '' }}
+          FRONTEND_URI: ${{ needs.deploy-frontend.result == 'success' && needs.build-frontend.outputs.image || '' }}
         with:
           host: ${{ needs.setup.outputs.remote_host }}
           username: ${{ vars.REMOTE_USER }}
           key: ${{ secrets.REMOTE_SSH_KEY }}
-          envs: ECR_REPOSITORY,IMAGE_TAG,ACTIVE
+          envs: BACKEND_URI,FRONTEND_URI
           script: |
-            CURRENT="${IMAGE_TAG}"
+            for IMAGE_URI in "$BACKEND_URI" "$FRONTEND_URI"; do
+              [ -n "$IMAGE_URI" ] || continue
+              IMAGE_PREFIX="${IMAGE_URI%:*}"
+              CURRENT="${IMAGE_URI##*:}"
 
-            if ! echo "$CURRENT" | grep -qE '^[vV][0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "Skip prune: IMAGE_TAG '${IMAGE_TAG}' is not semver"
-              exit 0
-            fi
-
-            # Two image repositories, not one: the backend image runs as admin
-            # and proxy, the frontend image as web. The registry host is not
-            # known on this side, so match on the repository name and take the
-            # full name back from `docker images`.
-            for part in backend frontend; do
-              mapfile -t REPOS < <(
-                docker images --format '{{.Repository}}' \
-                  | grep -- "/${ECR_REPOSITORY}-${part}/${ACTIVE}\$" \
-                  | sort -u
-              )
-              if [ ${#REPOS[@]} -eq 0 ]; then
-                echo "No ${part} images on this host"
+              if ! grep -Eq '^[vV][0-9]+\.[0-9]+\.[0-9]+$' <<< "$CURRENT"; then
+                echo "Skip version prune: ${IMAGE_URI} is not semver"
                 continue
               fi
 
-              for IMAGE_PREFIX in "${REPOS[@]}"; do
-                mapfile -t TAGS < <(
-                  docker images --format '{{.Repository}}:{{.Tag}}' \
-                    | grep "^${IMAGE_PREFIX}:" \
-                    | sed "s|^${IMAGE_PREFIX}:||" \
-                    | grep -E '^[vV][0-9]+\.[0-9]+\.[0-9]+$' \
-                    | sort -V
-                )
-                [ ${#TAGS[@]} -eq 0 ] && continue
+              if ! LOCAL_IMAGES=$(docker images --format '{{.Repository}} {{.Tag}}'); then
+                echo "Skip version prune: could not list local Docker images" >&2
+                continue
+              fi
 
-                PREV=$(printf '%s\n' "${TAGS[@]}" | sort -V | awk -v cur="$CURRENT" '
-                  { a[++n]=$0 }
-                  END { for(i=1;i<=n;i++) if(a[i]==cur && i>1) { print a[i-1]; exit } }')
+              mapfile -t TAGS < <(
+                awk -v repo="$IMAGE_PREFIX" '$1 == repo { print $2 }' <<< "$LOCAL_IMAGES" \
+                  | grep -E '^[vV][0-9]+\.[0-9]+\.[0-9]+$' \
+                  | sort -V
+              )
+              if ! grep -Fxq -- "$CURRENT" <<< "$(printf '%s\n' "${TAGS[@]}")"; then
+                echo "Skip version prune: ${IMAGE_URI} is not in the local version list"
+                continue
+              fi
 
-                if [ -n "$PREV" ]; then
-                  echo "Keep ${IMAGE_PREFIX}: ${CURRENT}, ${PREV}"
-                else
-                  echo "Keep ${IMAGE_PREFIX}: ${CURRENT} only (no previous version)"
-                fi
+              PREV=$(printf '%s\n' "${TAGS[@]}" | awk -v cur="$CURRENT" '
+                { a[++n]=$0 }
+                END { for(i=1;i<=n;i++) if(a[i]==cur && i>1) { print a[i-1]; exit } }')
+              if [ -n "$PREV" ]; then
+                echo "Keep ${IMAGE_PREFIX}: ${CURRENT}, ${PREV}"
+              else
+                echo "Keep ${IMAGE_PREFIX}: ${CURRENT} only (no previous version)"
+              fi
 
-                for tag in "${TAGS[@]}"; do
-                  [ "$tag" = "$CURRENT" ] && continue
-                  [ -n "$PREV" ] && [ "$tag" = "$PREV" ] && continue
-                  echo "Removing ${IMAGE_PREFIX}:${tag}"
-                  docker rmi "${IMAGE_PREFIX}:${tag}" 2>/dev/null || true
-                done
+              for tag in "${TAGS[@]}"; do
+                [ "$tag" = "$CURRENT" ] && continue
+                [ -n "$PREV" ] && [ "$tag" = "$PREV" ] && continue
+                echo "Removing ${IMAGE_PREFIX}:${tag}"
+                docker rmi "${IMAGE_PREFIX}:${tag}" 2>/dev/null || true
               done
             done
 
